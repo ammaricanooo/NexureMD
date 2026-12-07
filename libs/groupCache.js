@@ -1,5 +1,5 @@
 const groupCache = new Map();
-const CACHE_TTL = 2 * 60 * 1000; // 2 menit TTL
+const CACHE_TTL = 15 * 60 * 1000; // 15 menit TTL agar tidak memicu rate limit groupMetadata
 
 /**
  * Menyimpan metadata grup ke dalam cache.
