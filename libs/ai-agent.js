@@ -35,11 +35,38 @@ const BLOCKED_COMMAND_PATTERNS = [
     /\b(format|diskpart)\s+[a-z]:/i
 ];
 
+function stripAnsi(text) {
+    if (!text) return '';
+    return String(text).replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '');
+}
+
 function truncateText(text, maxChars = MAX_OUTPUT_CHARS) {
     if (!text) return '';
-    const str = String(text);
+    const str = stripAnsi(text);
     if (str.length <= maxChars) return str;
     return `${str.slice(0, maxChars)}\n... [output dipotong, total ${str.length} karakter]`;
+}
+
+function buildFallbackActionSummary(executedSteps, errorMsg) {
+    const lines = ['Aksi di server sudah dijalankan ya Kak~ (˶˃ ᵕ ˂˶) ✨', ''];
+    for (const step of executedSteps) {
+        const out = step.output || {};
+        const statusIcon = out.error || out.success === false ? '⚠️' : '✅';
+        lines.push(`${statusIcon} *${step.name}*`);
+        if (out.stdout && out.stdout !== '(kosong)') {
+            lines.push('```' + truncateText(out.stdout, 1200) + '```');
+        } else if (out.stderr) {
+            lines.push('```' + truncateText(out.stderr, 800) + '```');
+        } else if (out.error) {
+            lines.push(`• Error: ${out.error}`);
+        } else {
+            lines.push('• Selesai dijalankan.');
+        }
+    }
+    if (errorMsg) {
+        lines.push(`\n_(Catatan: AI gagal merangkum otomatis: ${errorMsg})_`);
+    }
+    return lines.join('\n').trim();
 }
 
 function resolveSafePath(targetPath = '.') {
@@ -129,7 +156,8 @@ const OWNER_SERVER_TOOLS = {
             const { stdout, stderr } = await execAsync(command, {
                 cwd: workDir,
                 timeout,
-                maxBuffer: 1024 * 1024 * 2
+                maxBuffer: 1024 * 1024 * 2,
+                env: { ...process.env, NO_COLOR: '1', FORCE_COLOR: '0' }
             });
 
             return {
@@ -463,19 +491,44 @@ export async function runAgentLoop({
         messages.push({ role: 'user', content: prompt });
     }
 
+    const executedSteps = [];
+
     for (let step = 1; step <= MAX_AGENT_STEPS; step++) {
         if (sock && remoteJid) {
             sock.sendPresenceUpdate('composing', remoteJid).catch(() => { });
         }
 
-        const aiText = await callWithFallback({
-            messages,
-            systemPrompt,
-            think: step === 1 ? think : false
-        });
+        let aiText;
+        try {
+            aiText = await callWithFallback({
+                messages,
+                systemPrompt,
+                think: step === 1 ? think : false
+            });
+        } catch (aiErr) {
+            // Jika sudah ada aksi yang berhasil dijalankan sebelumnya (misal restart pm2),
+            // coba retry sebentar lalu kirim ringkasan langsung agar tidak diam tanpa balasan
+            if (executedSteps.length > 0) {
+                console.warn(`[AIAgent] Step ${step} gagal menghubungi AI (${aiErr.message}), mencoba retry 2.5s...`);
+                await new Promise((r) => setTimeout(r, 2500));
+                try {
+                    aiText = await callWithFallback({
+                        messages,
+                        systemPrompt,
+                        think: false
+                    });
+                } catch (retryErr) {
+                    return buildFallbackActionSummary(executedSteps, retryErr.message);
+                }
+            } else {
+                throw aiErr;
+            }
+        }
 
         const toolCall = parseToolCall(aiText);
         if (!toolCall) {
+            if (aiText && aiText.trim()) return aiText;
+            if (executedSteps.length > 0) return buildFallbackActionSummary(executedSteps);
             return aiText;
         }
 
@@ -497,6 +550,12 @@ export async function runAgentLoop({
             toolOutput = { error: `Tool "${toolCall.name}" tidak dikenal.` };
         }
 
+        executedSteps.push({
+            name: toolCall.name,
+            arguments: toolCall.arguments,
+            output: toolOutput
+        });
+
         messages.push({ role: 'assistant', content: aiText });
         messages.push({
             role: 'user',
@@ -509,11 +568,19 @@ export async function runAgentLoop({
         content: 'Batas langkah eksekusi tercapai. JANGAN panggil tool lagi. Segera berikan ringkasan dan jawaban akhir kepada pengguna berdasarkan hasil yang sudah diperoleh.'
     });
 
-    const finalReply = await callWithFallback({
-        messages,
-        systemPrompt,
-        think: false
-    });
+    try {
+        const finalReply = await callWithFallback({
+            messages,
+            systemPrompt,
+            think: false
+        });
 
-    return String(finalReply || '').replace(/<tool_call>[\s\S]*?<\/tool_call>/gi, '').trim();
+        const cleanedFinal = String(finalReply || '').replace(/<tool_call>[\s\S]*?<\/tool_call>/gi, '').trim();
+        return cleanedFinal || buildFallbackActionSummary(executedSteps);
+    } catch (finalErr) {
+        if (executedSteps.length > 0) {
+            return buildFallbackActionSummary(executedSteps, finalErr.message);
+        }
+        throw finalErr;
+    }
 }

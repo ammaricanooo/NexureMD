@@ -496,10 +496,19 @@ Karakter & Gaya Komunikasi:
             // Simpan histori ke file JSON persisten (maksimal 16 item)
             saveSession(activeSessionKey, session);
 
-            const sentMsg = await sock.sendMessage(msgData.remoteJid, {
-                text: aiResponse,
-                mentions: [msgData.senderJid]
-            }, { quoted: m });
+            let sentMsg = null;
+            try {
+                sentMsg = await sock.sendMessage(msgData.remoteJid, {
+                    text: aiResponse,
+                    mentions: [msgData.senderJid]
+                }, { quoted: m });
+            } catch (sendErr) {
+                console.warn('[AutoAI] Gagal kirim dengan quoted, mengirim ulang tanpa quote:', sendErr.message);
+                sentMsg = await sock.sendMessage(msgData.remoteJid, {
+                    text: aiResponse,
+                    mentions: [msgData.senderJid]
+                });
+            }
 
             // Rekam ID pesan bot ke pemetaan thread sesi agar orang lain yang me-reply dapat mewarisi sesi ini
             if (sentMsg?.key?.id) {
@@ -517,10 +526,10 @@ Karakter & Gaya Komunikasi:
     } catch (error) {
         console.error('[AutoAI Handler Error]:', error.message);
 
-        // Jika direct command atau user me-mention bot secara eksplisit, berikan pesan error yang ramah
-        if (isDirect) {
+        // Kirim notifikasi error jika direct command atau jika Owner sedang memberi perintah
+        if (isDirect || isSenderOwner(sock, msgData)) {
             await sock.sendMessage(msgData.remoteJid, {
-                text: `Uwaaa gomenne kak~ (╥﹏╥) Otak AI Nexure lagi pusing/kelelahan nih.. Coba tanyakan lagi sebentar yaa! ✨`
+                text: `Uwaaa gomenne kak~ (╥﹏╥) Otak AI Nexure lagi error: ${error.message}`
             }, { quoted: m }).catch(() => { });
         }
         return false;
