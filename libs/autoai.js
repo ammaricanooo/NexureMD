@@ -5,7 +5,6 @@ import config from '../config.js';
 import Group from '../databases/orm/Group.js';
 import Setting from '../databases/orm/Setting.js';
 import { resolveLidToJid } from './lid-resolver.js';
-import { callGemini } from './gemini.js';
 import { getAgentSystemInstructions, runAgentLoop } from './ai-agent.js';
 import { getSession, saveSession } from './ai-session-manager.js';
 
@@ -428,60 +427,33 @@ Karakter & Gaya Komunikasi:
         let aiResponse = null;
         const isAudioOrVideo = aiMedia && (aiMedia.category === 'audio' || aiMedia.category === 'video');
 
+        let mediaDataUri = null;
+        let promptForLoop = fullPromptText;
+
         if (isAudioOrVideo) {
-            // Audio/VN dan Video menggunakan Gemini jika API key tersedia
-            if (config.GEMINI_API_KEY) {
-                const userParts = [];
-                if (aiMedia.fileName) {
-                    userParts.push({ text: `[Lampiran File: ${aiMedia.fileName}]\n` });
-                }
-                userParts.push({
-                    inlineData: {
-                        mimeType: aiMedia.mimeType,
-                        data: aiMedia.data
-                    }
-                });
-                userParts.push({ text: fullPromptText });
-
-                aiResponse = await callGemini({
-                    contents: [
-                        ...session.history,
-                        { role: 'user', parts: userParts }
-                    ],
-                    systemInstruction,
-                    temperature: 0.7,
-                    maxTokens: 1500
-                });
+            const mediaDesc = aiMedia.fileName ? `${aiMedia.category} (${aiMedia.fileName}, ${aiMedia.mimeType})` : `${aiMedia.category} (${aiMedia.mimeType})`;
+            promptForLoop = `[Lampiran Media Pengguna: ${mediaDesc}]\n${fullPromptText}`;
+        } else if (aiMedia?.data) {
+            if (aiMedia.category === 'image' && aiMedia.buffer) {
+                mediaDataUri = await compressImageToDataUri(aiMedia.buffer, aiMedia.mimeType || 'image/jpeg');
             } else {
-                await sock.sendMessage(msgData.remoteJid, {
-                    text: `Halo Kak ${userName}~ (˶˃ ᵕ ˂˶) ✨\n\nAI Nexure DeeperSeeker saat ini berfokus pada teks cerdas, analisis dokumen, gambar/foto, dan percakapan interaktif. Untuk transkrip rekaman suara/video memerlukan konfigurasi Gemini API yaa~ 💕`
-                }, { quoted: m });
-                return true;
+                mediaDataUri = `data:${aiMedia.mimeType || 'application/octet-stream'};base64,${aiMedia.data}`;
             }
-        } else {
-            // Teks, reply chat, dokumen, serta gambar/foto (dikompres sharp) diproses oleh DeeperSeeker + Tool Loop
-            let mediaDataUri = null;
-            if (aiMedia?.data) {
-                if (aiMedia.category === 'image' && aiMedia.buffer) {
-                    mediaDataUri = await compressImageToDataUri(aiMedia.buffer, aiMedia.mimeType || 'image/jpeg');
-                } else {
-                    mediaDataUri = `data:${aiMedia.mimeType || 'application/octet-stream'};base64,${aiMedia.data}`;
-                }
-            }
-
-            aiResponse = await runAgentLoop({
-                prompt: fullPromptText,
-                imgUrl: mediaDataUri,
-                history: session.history,
-                systemPrompt: systemInstruction,
-                think,
-                isOwner,
-                sock,
-                m,
-                msgData,
-                remoteJid: msgData.remoteJid
-            });
         }
+
+        aiResponse = await runAgentLoop({
+            prompt: promptForLoop,
+            imgUrl: mediaDataUri,
+            inlineMedia: isAudioOrVideo ? aiMedia : null,
+            history: session.history,
+            systemPrompt: systemInstruction,
+            think,
+            isOwner,
+            sock,
+            m,
+            msgData,
+            remoteJid: msgData.remoteJid
+        });
 
         if (aiResponse) {
             session.history.push({

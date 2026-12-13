@@ -346,16 +346,38 @@ const OWNER_SERVER_TOOLS = {
 };
 
 /**
+ * Membangun daftar ringkas seluruh plugin command yang sedang aktif secara dinamis dari hot-reload
+ * agar AI selalu tahu fitur terbaru tanpa perlu menulis manual di instruksi.
+ * @param {boolean} isOwner
+ */
+function getDynamicBotCommandsList(isOwner = false) {
+    const lines = [];
+    for (const p of plugins) {
+        if (!Array.isArray(p.command) || p.command.length === 0) continue;
+        if (p.isOwner && !isOwner) continue;
+        const primary = p.command[0];
+        if (!primary || FORBIDDEN_BOT_COMMANDS.has(primary)) continue;
+        const aliases = p.command.slice(1, 3).map((c) => `.${c}`).join(', ');
+        const desc = (p.description || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+        lines.push(`• .${primary}${aliases ? ` (${aliases})` : ''}${desc ? `: ${desc}` : ''}`);
+    }
+    return lines.length > 0 ? lines.join('\n') : '(Daftar plugin belum dimuat)';
+}
+
+/**
  * Instruksi tool untuk disisipkan ke system prompt sesuai hak akses (Publik vs Owner)
  * @param {boolean} isOwner
  */
 export function getAgentSystemInstructions(isOwner = false) {
+    const commandCatalog = getDynamicBotCommandsList(isOwner);
+
     const publicSection = `
 KEMAMPUAN TOOL PINTAR (WEB & BOT COMMAND):
 Kamu punya akses ke tool nyata berikut jika dibutuhkan:
 1. web_search({"query": "...", "maxResults": 5}) -> Cari informasi terbaru di internet (berita, cuaca, kurs, fakta terkini, dll).
 2. fetch_webpage({"url": "https://..."}) -> Buka dan baca isi teks dari sebuah link/URL halaman web.
-3. run_bot_command({"command": ".namacommand argumen"}) -> Jalankan fitur plugin bot WhatsApp secara langsung jika pengguna meminta aksi seperti download video/musik (misal ".tiktok <url>", ".ytmp3 <url>", ".play <judul>"), buat stiker (".sticker"), atau cari gambar (".pin <kata kunci>").`;
+3. run_bot_command({"command": ".namacommand argumen"}) -> Jalankan fitur plugin bot WhatsApp di bawah ini secara langsung sesuai permintaan pengguna:
+${commandCatalog}`;
 
     const ownerSection = isOwner ? `
 
@@ -411,7 +433,33 @@ function parseToolCall(responseText) {
  * Memanggil DeeperSeeker dengan fallback otomatis ke Gemini jika DeeperSeeker gagal/sibuk,
  * sehingga loop tool-calling tetap berjalan mulus di provider mana pun.
  */
-async function callWithFallback({ messages, systemPrompt, think = false }) {
+async function callWithFallback({ messages, systemPrompt, think = false, inlineMedia = null }) {
+    // Jika ada lampiran audio/video dan Gemini API tersedia, gunakan Gemini dulu agar audio/video bisa didengar/ditonton,
+    // lalu jika gagal atau tidak ada Gemini API key, tetap lanjut ke DeeperSeeker (bisa menjalankan tool konversi seperti .tomp3 / .sa)
+    if (inlineMedia && config.GEMINI_API_KEY) {
+        try {
+            const geminiContents = messages.map((msg, idx) => {
+                const role = msg.role === 'assistant' ? 'model' : 'user';
+                const parts = Array.isArray(msg.content)
+                    ? msg.content.map((c) => ({ text: c.type === 'text' ? (c.text || '') : '' })).filter(p => p.text)
+                    : [{ text: String(msg.content || '') }];
+                if (idx === messages.length - 1 && role === 'user' && inlineMedia.data) {
+                    parts.unshift({ inlineData: { mimeType: inlineMedia.mimeType, data: inlineMedia.data } });
+                }
+                return { role, parts: parts.length ? parts : [{ text: '' }] };
+            });
+
+            return await callGemini({
+                contents: geminiContents,
+                systemInstruction: systemPrompt,
+                temperature: 0.7,
+                maxTokens: 1500
+            });
+        } catch (gemErr) {
+            console.warn('[AIAgent] Gemini audio/video gagal, lanjut ke DeeperSeeker:', gemErr.message);
+        }
+    }
+
     try {
         return await callDeeperSeeker({
             messages,
@@ -458,6 +506,7 @@ async function callWithFallback({ messages, systemPrompt, think = false }) {
 export async function runAgentLoop({
     prompt,
     imgUrl = null,
+    inlineMedia = null,
     history = [],
     systemPrompt,
     think = false,
@@ -503,7 +552,8 @@ export async function runAgentLoop({
             aiText = await callWithFallback({
                 messages,
                 systemPrompt,
-                think: step === 1 ? think : false
+                think: step === 1 ? think : false,
+                inlineMedia: step === 1 ? inlineMedia : null
             });
         } catch (aiErr) {
             // Jika sudah ada aksi yang berhasil dijalankan sebelumnya (misal restart pm2),
