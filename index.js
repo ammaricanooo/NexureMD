@@ -330,6 +330,14 @@ async function connectToWhatsApp() {
             if (activeSock !== sock) return;
             if (update?.id) {
                 deleteGroupMetadata(update.id);
+                // Refresh metadata grup di background agar status promote/demote admin langsung terbaca
+                sock.groupMetadata(update.id)
+                    .then((meta) => {
+                        if (meta && Array.isArray(meta.participants)) {
+                            setGroupMetadata(update.id, meta);
+                        }
+                    })
+                    .catch(() => { });
             }
             const { plugins } = await import('./libs/hot-reload.js');
             for (const plugin of plugins) {

@@ -315,6 +315,7 @@ export async function executeAiPrompt(sock, m, msgData, { promptText = '', isDir
         }
 
         const userName = msgData.pushName || 'Kakak manis';
+        const isOwner = isSenderOwner(sock, msgData);
 
         // Deteksi apakah pesan saat ini me-reply pesan balasan bot sebelumnya (Thread Inheritance)
         const ownSessionKey = `${msgData.remoteJid}:${msgData.senderJid}`;
@@ -402,7 +403,6 @@ export async function executeAiPrompt(sock, m, msgData, { promptText = '', isDir
             ? `- Catatan Thread: Ini adalah kelanjutan diskusi grup yang sebelumnya dimulai oleh Kak ${originalThreadOwner ? '@' + originalThreadOwner.split('@')[0] : 'anggota lain'}, dan saat ini sedang ditanggapi/dilanjutkan oleh Kak ${userName}. Pahami riwayat diskusi di atas secara berkesinambungan dan jawab pertanyaan Kak ${userName} secara relevan.`
             : '';
 
-        const isOwner = isSenderOwner(sock, msgData);
         const agentInstructions = `\n\n${getAgentSystemInstructions(isOwner)}`;
 
         const systemInstruction = `

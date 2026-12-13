@@ -123,6 +123,12 @@ const PUBLIC_TOOLS = {
             const { user, group, setting } = await processAuth(ctx.sock, clonedMsgData);
             const isValid = await validatePlugin(ctx.sock, ctx.m, clonedMsgData, user, group, targetPlugin, setting);
             if (!isValid) {
+                if (targetPlugin.isAdmin && !clonedMsgData.isAdmin && !user?.isOwner) {
+                    return { success: false, message: `Gagal: Pengirim bukan Admin grup untuk menjalankan .${cmdName}.` };
+                }
+                if (targetPlugin.isBotAdmin && !clonedMsgData.isBotAdmin) {
+                    return { success: false, message: `Gagal: Bot belum berstatus Admin grup untuk menjalankan .${cmdName}.` };
+                }
                 return { success: false, message: `Pengguna tidak memenuhi syarat izin/limit untuk menjalankan .${cmdName}.` };
             }
 
@@ -317,31 +323,72 @@ const OWNER_SERVER_TOOLS = {
         return { query, baseDir, matches: results };
     },
 
-    async send_file_to_chat({ path: filePath, caption = '' }, ctx) {
-        if (!filePath) return { error: 'Parameter path wajib diisi.' };
+    async send_file_to_chat({ path: filePath, paths, caption = '', asDocument = false }, ctx) {
         if (!ctx?.sock || !ctx?.remoteJid) return { error: 'Konteks WhatsApp tidak tersedia.' };
 
-        const fullPath = resolveSafePath(filePath);
-        try {
-            const stat = await fs.stat(fullPath);
-            if (stat.size > 50 * 1024 * 1024) {
-                return { error: 'Ukuran file terlalu besar untuk dikirim ke WhatsApp (> 50 MB).' };
-            }
-            const buffer = await fs.readFile(fullPath);
-            const fileName = path.basename(fullPath);
-            const mimetype = mimeLookup(fileName) || 'application/octet-stream';
+        const targetPaths = Array.isArray(paths) && paths.length > 0
+            ? paths
+            : (filePath ? [filePath] : []);
 
-            await ctx.sock.sendMessage(ctx.remoteJid, {
-                document: buffer,
-                fileName,
-                mimetype,
-                caption: caption || `File dari server: ${fileName}`
-            }, { quoted: ctx.m });
-
-            return { success: true, sent: fileName, sizeBytes: stat.size };
-        } catch (err) {
-            return { error: `Gagal mengirim file ${fullPath}: ${err.message}` };
+        if (targetPaths.length === 0) {
+            return { error: 'Parameter path atau paths wajib diisi.' };
         }
+
+        const sentFiles = [];
+        const errors = [];
+
+        for (const target of targetPaths.slice(0, 10)) {
+            const fullPath = resolveSafePath(target);
+            try {
+                const stat = await fs.stat(fullPath);
+                if (stat.isDirectory()) {
+                    errors.push(`${target}: merupakan folder, bukan file.`);
+                    continue;
+                }
+                if (stat.size > 50 * 1024 * 1024) {
+                    errors.push(`${target}: ukuran file > 50 MB.`);
+                    continue;
+                }
+
+                const buffer = await fs.readFile(fullPath);
+                const fileName = path.basename(fullPath);
+                const mimetype = mimeLookup(fileName) || 'application/octet-stream';
+                const ext = path.extname(fileName).toLowerCase();
+                const fileCaption = caption || `File dari server: ${fileName}`;
+
+                if (!asDocument && ['.jpg', '.jpeg', '.png'].includes(ext)) {
+                    await ctx.sock.sendMessage(ctx.remoteJid, {
+                        image: buffer,
+                        mimetype,
+                        caption: fileCaption
+                    }, { quoted: ctx.m });
+                } else if (!asDocument && ['.mp4', '.mov', '.mkv'].includes(ext)) {
+                    await ctx.sock.sendMessage(ctx.remoteJid, {
+                        video: buffer,
+                        mimetype,
+                        caption: fileCaption
+                    }, { quoted: ctx.m });
+                } else {
+                    await ctx.sock.sendMessage(ctx.remoteJid, {
+                        document: buffer,
+                        fileName,
+                        mimetype,
+                        caption: fileCaption
+                    }, { quoted: ctx.m });
+                }
+
+                sentFiles.push({ file: fileName, sizeBytes: stat.size });
+            } catch (err) {
+                errors.push(`${target}: ${err.message}`);
+            }
+        }
+
+        return {
+            success: sentFiles.length > 0,
+            sentCount: sentFiles.length,
+            sentFiles,
+            errors: errors.length > 0 ? errors : undefined
+        };
     }
 };
 
@@ -389,44 +436,53 @@ Sebagai Owner Utama, kamu juga memiliki akses penuh ke server tempat bot berjala
 7. write_file({"path": "...", "content": "..."}) -> Buat atau timpa file di server.
 8. list_dir({"path": "."}) -> Lihat daftar file & folder di server.
 9. search_files({"query": "...", "dir": "."}) -> Cari kata/teks di dalam project server.
-10. send_file_to_chat({"path": "...", "caption": "..."}) -> Kirim file dari server langsung ke chat WhatsApp ini.` : '';
+10. send_file_to_chat({"paths": ["file1", "file2"], "caption": "..."}) -> Kirim 1 atau banyak file/foto sekaligus dari server ke chat WhatsApp ini (isi "paths" dengan array semua file yang diminta agar terkirim semua sekaligus, atau "path" untuk 1 file).` : `
+
+BATASAN KEAMANAN SERVER (PENGGUNA NON-OWNER):
+- Pengguna saat ini BUKAN Owner Bot. Kamu TIDAK memiliki akses ke server, terminal, PM2, folder/file sistem (seperti tmp, .env, logs, config), maupun mengirim file dari server untuk pengguna ini.
+- Untuk obrolan biasa atau menanggapi topik diskusi sebelumnya, layani seperti biasa dengan ramah.
+- NAMUN, jika pengguna ini meminta mengeksekusi sesuatu di server, mengecek/merestart server, melihat isi folder/file server, atau meminta dikirimkan file/foto dari folder server (meskipun sebelumnya ada di riwayat thread Owner), DILARANG KERAS mengiyakan atau berpura-pura mengirim! TOLAK dengan tegas & sopan bahwa akses serta eksekusi server hanya khusus untuk Owner.`;
 
     return `${publicSection}${ownerSection}
 
 ATURAN PEMANGGILAN TOOL:
 - Hanya panggil tool jika pertanyaan memang membutuhkan data internet real-time, membuka URL, menjalankan fitur bot, atau aksi server (jika hanya ngobrol biasa atau pertanyaan pengetahuan umum, jawab langsung tanpa tool).
-- Saat memanggil tool, balas HANYA dengan blok XML berikut (tanpa teks lain di luar tag):
+- Saat memanggil tool, balas HANYA dengan blok XML berikut (boleh menyertakan lebih dari satu blok <tool_call> jika ada beberapa aksi yang perlu dijalankan sekaligus):
 <tool_call>
 {"name": "nama_tool", "arguments": {"param": "nilai"}}
 </tool_call>
 - Setelah tool dieksekusi, kamu akan menerima hasilnya dalam blok <tool_result>...</tool_result>.
+- Jika pengguna meminta mengirim lebih dari 1 file, pastikan SEMUA file yang diminta dikirim semuanya (pakai parameter "paths": [...] di send_file_to_chat) sebelum menyatakan selesai.
 - Maksimal ${MAX_AGENT_STEPS} langkah per giliran. Setelah informasi cukup (atau command bot sudah berhasil dieksekusi), berikan jawaban akhir yang ramah dengan gaya Nexure-Bot!`.trim();
 }
 
 /**
- * Mengekstrak pemanggilan tool dari respon teks AI
+ * Mengekstrak satu atau lebih pemanggilan tool dari respon teks AI
  */
-function parseToolCall(responseText) {
-    if (!responseText || typeof responseText !== 'string') return null;
+function parseToolCalls(responseText) {
+    if (!responseText || typeof responseText !== 'string') return [];
 
-    const xmlMatch = responseText.match(/<tool_call>\s*([\s\S]*?)\s*<\/tool_call>/i);
-    if (!xmlMatch) return null;
+    const calls = [];
+    const matches = responseText.matchAll(/<tool_call>\s*([\s\S]*?)\s*<\/tool_call>/gi);
 
-    let jsonStr = xmlMatch[1].trim();
-    jsonStr = jsonStr.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+    for (const match of matches) {
+        let jsonStr = match[1].trim();
+        jsonStr = jsonStr.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
 
-    try {
-        const parsed = JSON.parse(jsonStr);
-        if (parsed && typeof parsed.name === 'string') {
-            return {
-                name: parsed.name.trim(),
-                arguments: parsed.arguments && typeof parsed.arguments === 'object' ? parsed.arguments : {}
-            };
+        try {
+            const parsed = JSON.parse(jsonStr);
+            if (parsed && typeof parsed.name === 'string') {
+                calls.push({
+                    name: parsed.name.trim(),
+                    arguments: parsed.arguments && typeof parsed.arguments === 'object' ? parsed.arguments : {}
+                });
+            }
+        } catch (err) {
+            console.warn('[AIAgent] Gagal parse JSON tool_call:', err.message);
         }
-    } catch (err) {
-        console.warn('[AIAgent] Gagal parse JSON tool_call:', err.message);
     }
-    return null;
+
+    return calls;
 }
 
 /**
@@ -575,41 +631,45 @@ export async function runAgentLoop({
             }
         }
 
-        const toolCall = parseToolCall(aiText);
-        if (!toolCall) {
+        const toolCalls = parseToolCalls(aiText);
+        if (toolCalls.length === 0) {
             if (aiText && aiText.trim()) return aiText;
             if (executedSteps.length > 0) return buildFallbackActionSummary(executedSteps);
             return aiText;
         }
 
-        let toolOutput;
-        const publicFn = PUBLIC_TOOLS[toolCall.name];
-        const ownerFn = OWNER_SERVER_TOOLS[toolCall.name];
+        const stepResults = [];
+        for (const toolCall of toolCalls) {
+            let toolOutput;
+            const publicFn = PUBLIC_TOOLS[toolCall.name];
+            const ownerFn = OWNER_SERVER_TOOLS[toolCall.name];
 
-        if (publicFn) {
-            console.log(`[AIAgent] Step ${step} eksekusi tool publik: ${toolCall.name}`, toolCall.arguments);
-            toolOutput = await publicFn(toolCall.arguments, { sock, m, msgData, remoteJid });
-        } else if (ownerFn) {
-            if (!isOwner) {
-                toolOutput = { error: `Akses ditolak: Tool "${toolCall.name}" hanya tersedia untuk Owner Bot.` };
+            if (publicFn) {
+                console.log(`[AIAgent] Step ${step} eksekusi tool publik: ${toolCall.name}`, toolCall.arguments);
+                toolOutput = await publicFn(toolCall.arguments, { sock, m, msgData, remoteJid });
+            } else if (ownerFn) {
+                if (!isOwner) {
+                    toolOutput = { error: `Akses ditolak: Tool "${toolCall.name}" hanya tersedia untuk Owner Bot.` };
+                } else {
+                    console.log(`[AIAgent] Step ${step} eksekusi tool owner: ${toolCall.name}`, toolCall.arguments);
+                    toolOutput = await ownerFn(toolCall.arguments, { sock, m, msgData, remoteJid });
+                }
             } else {
-                console.log(`[AIAgent] Step ${step} eksekusi tool owner: ${toolCall.name}`, toolCall.arguments);
-                toolOutput = await ownerFn(toolCall.arguments, { sock, m, msgData, remoteJid });
+                toolOutput = { error: `Tool "${toolCall.name}" tidak dikenal.` };
             }
-        } else {
-            toolOutput = { error: `Tool "${toolCall.name}" tidak dikenal.` };
-        }
 
-        executedSteps.push({
-            name: toolCall.name,
-            arguments: toolCall.arguments,
-            output: toolOutput
-        });
+            executedSteps.push({
+                name: toolCall.name,
+                arguments: toolCall.arguments,
+                output: toolOutput
+            });
+            stepResults.push(`<tool_result name="${toolCall.name}">\n${truncateText(JSON.stringify(toolOutput, null, 2))}\n</tool_result>`);
+        }
 
         messages.push({ role: 'assistant', content: aiText });
         messages.push({
             role: 'user',
-            content: `<tool_result name="${toolCall.name}">\n${truncateText(JSON.stringify(toolOutput, null, 2))}\n</tool_result>\n\nGunakan hasil tool di atas untuk melanjutkan atau memberikan jawaban akhir yang rapi.`
+            content: `${stepResults.join('\n\n')}\n\nGunakan hasil tool di atas untuk melanjutkan atau memberikan jawaban akhir yang rapi.`
         });
     }
 

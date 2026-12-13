@@ -130,21 +130,26 @@ export const processAuth = async (sock, msgData) => {
         const configBotNum = normalizePhone(config.BOT_NUMBER);
         const botIdentifiers = new Set([botNum, botLidNum, configBotNum].filter(Boolean));
 
-        const isBotParticipant = (p) => {
+        const matchesAnyIdentifier = (p, identifierSet, rawJidList = []) => {
             if (!p) return false;
-            const pIdNum = jidToNum(p.id);
-            const pLidNum = jidToNum(p.lid);
-            const pPhoneNum = normalizePhone(pIdNum);
-            const pResolvedNum = normalizePhone(jidToNum(resolveLidToJid(p.id)));
-            const pLidResolvedNum = normalizePhone(jidToNum(resolveLidToJid(p.lid)));
-            return (
-                botIdentifiers.has(pIdNum) ||
-                botIdentifiers.has(pLidNum) ||
-                botIdentifiers.has(pPhoneNum) ||
-                botIdentifiers.has(pResolvedNum) ||
-                botIdentifiers.has(pLidResolvedNum)
-            );
+            const fields = [p.id, p.lid, p.phoneNumber, p.jid].filter(Boolean);
+            for (const f of fields) {
+                if (rawJidList.includes(f)) return true;
+                const rawNum = jidToNum(f);
+                const normNum = normalizePhone(rawNum);
+                const resolvedNum = normalizePhone(jidToNum(resolveLidToJid(f)));
+                if (
+                    (rawNum && identifierSet.has(rawNum)) ||
+                    (normNum && identifierSet.has(normNum)) ||
+                    (resolvedNum && identifierSet.has(resolvedNum))
+                ) {
+                    return true;
+                }
+            }
+            return false;
         };
+
+        const isBotParticipant = (p) => matchesAnyIdentifier(p, botIdentifiers, [sock?.user?.id, sock?.user?.lid].filter(Boolean));
 
         // Kumpulkan identifier pengirim pesan
         const senderNum = normalizePhone(jidToNum(msgData.senderJid));
@@ -153,24 +158,11 @@ export const processAuth = async (sock, msgData) => {
         const senderRawParticipant = jidToNum(msgData.rawSenderJid || msgData.participant);
         const senderIdentifiers = new Set([senderNum, rawSenderNum, senderRawId, senderRawParticipant].filter(Boolean));
 
-        const isSenderParticipant = (p) => {
-            if (!p) return false;
-            const pIdNum = jidToNum(p.id);
-            const pLidNum = jidToNum(p.lid);
-            const pPhoneNum = normalizePhone(pIdNum);
-            const pResolvedNum = normalizePhone(jidToNum(resolveLidToJid(p.id)));
-            const pLidResolvedNum = normalizePhone(jidToNum(resolveLidToJid(p.lid)));
-            return (
-                senderIdentifiers.has(pIdNum) ||
-                senderIdentifiers.has(pLidNum) ||
-                senderIdentifiers.has(pPhoneNum) ||
-                senderIdentifiers.has(pResolvedNum) ||
-                senderIdentifiers.has(pLidResolvedNum) ||
-                p.id === msgData.senderJid ||
-                p.lid === msgData.senderJid ||
-                (msgData.rawSenderJid && (p.id === msgData.rawSenderJid || p.lid === msgData.rawSenderJid))
-            );
-        };
+        const isSenderParticipant = (p) => matchesAnyIdentifier(
+            p,
+            senderIdentifiers,
+            [msgData.senderJid, msgData.rawSenderJid, msgData.participant].filter(Boolean)
+        );
 
         let botParticipant = metadata?.participants?.find(isBotParticipant);
         let isBotAdmin = botParticipant?.admin === 'admin' || botParticipant?.admin === 'superadmin';

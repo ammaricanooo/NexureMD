@@ -16,8 +16,8 @@ export const resolveLidToJid = (jid) => {
         return jid;
     }
 
-    // Ekstrak ID LID (bisa berupa angka atau string acak)
-    const lidMatch = jid.match(/^([^@]+)@lid$/);
+    // Ekstrak ID LID (bisa berupa angka atau string acak, bersihkan suffix :device jika ada)
+    const lidMatch = jid.match(/^([^:@]+)(?::\d+)?@lid$/);
     if (!lidMatch) return jid;
 
     const lidNumber = lidMatch[1];
