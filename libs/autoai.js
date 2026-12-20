@@ -441,6 +441,7 @@ Karakter & Gaya Komunikasi:
             }
         }
 
+        let actionHistoryNote = '';
         aiResponse = await runAgentLoop({
             prompt: promptForLoop,
             imgUrl: mediaDataUri,
@@ -452,34 +453,60 @@ Karakter & Gaya Komunikasi:
             sock,
             m,
             msgData,
-            remoteJid: msgData.remoteJid
+            remoteJid: msgData.remoteJid,
+            onActions: (_steps, summary) => {
+                actionHistoryNote = summary;
+            }
         });
 
         if (aiResponse) {
+            // Batasi ukuran teks dokumen/prompt yang disimpan ke memori persisten agar sesi tidak membengkak
+            const historyUserText = fullPromptText.length > 2500
+                ? `${fullPromptText.slice(0, 2500)}\n... [konteks sebelumnya dipotong]`
+                : fullPromptText;
+            const historyModelText = actionHistoryNote
+                ? `${actionHistoryNote}\n${aiResponse}`
+                : aiResponse;
+
             session.history.push({
                 role: 'user',
-                parts: [{ text: fullPromptText }]
+                parts: [{ text: historyUserText }]
             });
             session.history.push({
                 role: 'model',
-                parts: [{ text: aiResponse }]
+                parts: [{ text: historyModelText }]
             });
 
             // Simpan histori ke file JSON persisten (maksimal 16 item)
             saveSession(activeSessionKey, session);
 
+            // Pecah pesan panjang (> 3800 karakter) agar tidak terpotong oleh WhatsApp
+            const chunks = [];
+            const MAX_WA_CHARS = 3800;
+            let remaining = String(aiResponse);
+            while (remaining.length > MAX_WA_CHARS) {
+                let splitIdx = remaining.lastIndexOf('\n', MAX_WA_CHARS);
+                if (splitIdx < MAX_WA_CHARS * 0.5) splitIdx = MAX_WA_CHARS;
+                chunks.push(remaining.slice(0, splitIdx).trim());
+                remaining = remaining.slice(splitIdx).trim();
+            }
+            if (remaining) chunks.push(remaining);
+
             let sentMsg = null;
-            try {
-                sentMsg = await sock.sendMessage(msgData.remoteJid, {
-                    text: aiResponse,
-                    mentions: [msgData.senderJid]
-                }, { quoted: m });
-            } catch (sendErr) {
-                console.warn('[AutoAI] Gagal kirim dengan quoted, mengirim ulang tanpa quote:', sendErr.message);
-                sentMsg = await sock.sendMessage(msgData.remoteJid, {
-                    text: aiResponse,
-                    mentions: [msgData.senderJid]
-                });
+            for (let i = 0; i < chunks.length; i++) {
+                const payload = i === 0
+                    ? { text: chunks[i], mentions: [msgData.senderJid] }
+                    : { text: chunks[i] };
+                try {
+                    sentMsg = await sock.sendMessage(
+                        msgData.remoteJid,
+                        payload,
+                        i === 0 ? { quoted: m } : undefined
+                    );
+                } catch (sendErr) {
+                    console.warn('[AutoAI] Gagal kirim dengan quoted, mengirim ulang tanpa quote:', sendErr.message);
+                    sentMsg = await sock.sendMessage(msgData.remoteJid, payload);
+                }
             }
 
             // Rekam ID pesan bot ke pemetaan thread sesi agar orang lain yang me-reply dapat mewarisi sesi ini
@@ -533,13 +560,7 @@ export async function handleAutoAiMessage(sock, m, msgData) {
         }
 
         // Cek status maintenance publik
-        const rawBotId = sock?.user?.id || '';
-        const rawBotLid = sock?.user?.lid || '';
-        const botNum = rawBotId.split(':')[0].split('@')[0];
-        const configBotNum = config.BOT_NUMBER ? config.BOT_NUMBER.replace(/[^0-9]/g, '') : '';
-        const ownerNum = config.OWNER_NUMBER ? config.OWNER_NUMBER.replace(/[^0-9]/g, '') : '';
-        const senderNum = msgData.senderJid?.split('@')[0].split(':')[0];
-        const isOwner = (senderNum === ownerNum) || (senderNum === botNum) || (senderNum === configBotNum) || msgData.fromMe;
+        const isOwner = isSenderOwner(sock, msgData);
 
         const setting = await Setting.findByPk(1);
         if (setting && !setting.is_public && !isOwner) {
