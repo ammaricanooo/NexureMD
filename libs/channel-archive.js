@@ -12,6 +12,7 @@ const MEDIA_DIR = path.join(DATA_DIR, 'channel_media');
 const STORE_PATH = path.join(DATA_DIR, 'channel_tasks.json');
 
 const SYNC_COOLDOWN_MS = 15 * 1000;
+const QUERY_TIMEOUT_MS = 15 * 1000;
 const MAX_BACKFILL_PAGES = 15; // 15 x 100 = hingga 1500 pesan riwayat
 const PAGE_SIZE = 100;
 const DEFAULT_MEDIA_HOST = 'https://mmg.whatsapp.net';
@@ -383,6 +384,22 @@ function parseNewsletterFetchNodes(iqResult) {
     return parsed;
 }
 
+function withTimeout(promise, ms, label) {
+    return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`${label} timeout (${ms}ms)`)), ms);
+        Promise.resolve(promise).then(
+            (val) => {
+                clearTimeout(timer);
+                resolve(val);
+            },
+            (err) => {
+                clearTimeout(timer);
+                reject(err);
+            }
+        );
+    });
+}
+
 async function queryNewsletterMessagesNode(sock, attrs) {
     return sock.query({
         tag: 'iq',
@@ -393,7 +410,20 @@ async function queryNewsletterMessagesNode(sock, attrs) {
             to: S_WHATSAPP_NET
         },
         content: [{ tag: 'messages', attrs }]
-    });
+    }, QUERY_TIMEOUT_MS);
+}
+
+async function queryNewsletterUpdatesNode(sock, jid, attrs) {
+    return sock.query({
+        tag: 'iq',
+        attrs: {
+            id: sock.generateMessageTag(),
+            type: 'get',
+            xmlns: 'newsletter',
+            to: jid
+        },
+        content: [{ tag: 'message_updates', attrs }]
+    }, QUERY_TIMEOUT_MS);
 }
 
 async function fetchOlderNewsletterPage(sock, strategy, { jid, inviteCode, count, beforeServerId }) {
@@ -416,19 +446,13 @@ async function fetchOlderNewsletterPage(sock, strategy, { jid, inviteCode, count
             });
             return parseNewsletterFetchNodes(raw);
         }
-        const raw = await sock.query({
-            tag: 'iq',
-            attrs: {
-                id: sock.generateMessageTag(),
-                type: 'get',
-                xmlns: 'newsletter',
-                to: jid
-            },
-            content: [{ tag: 'message_updates', attrs: { count: String(count), before: String(beforeServerId) } }]
+        const raw = await queryNewsletterUpdatesNode(sock, jid, {
+            count: String(count),
+            before: String(beforeServerId)
         });
         return parseNewsletterFetchNodes(raw);
     }
-    const result = await sock.newsletterFetchMessages(jid, count);
+    const result = await withTimeout(sock.newsletterFetchMessages(jid, count), QUERY_TIMEOUT_MS, 'newsletterFetchMessages');
     return parseNewsletterFetchNodes(result);
 }
 
@@ -458,6 +482,7 @@ export async function syncChannelHistory(sock, targetJid = null, { force = false
 
     const inviteCode = store.channel?.invite || extractInviteCode(config.TASK_CHANNEL_INVITE);
     const canRawQuery = typeof sock.query === 'function' && typeof sock.generateMessageTag === 'function';
+    console.log(`[ChannelArchive] Sinkronisasi dimulai untuk ${store.channel?.name || jid} (${jid})...`);
 
     try {
         const seenServerIds = new Set();
@@ -482,18 +507,24 @@ export async function syncChannelHistory(sock, targetJid = null, { force = false
                         });
                     }
                 }
-                if (typeof sock.newsletterFetchMessages === 'function') {
+                if (typeof sock.newsletterFetchMessages === 'function' || canRawQuery) {
                     attempts.push({
                         name: 'message_updates_default',
-                        run: () => sock.newsletterFetchMessages(jid, PAGE_SIZE)
+                        run: () => canRawQuery
+                            ? queryNewsletterUpdatesNode(sock, jid, { count: String(PAGE_SIZE) })
+                            : withTimeout(sock.newsletterFetchMessages(jid, PAGE_SIZE), QUERY_TIMEOUT_MS, 'message_updates_default')
                     });
                     attempts.push({
                         name: 'message_updates_since0',
-                        run: () => sock.newsletterFetchMessages(jid, PAGE_SIZE, 0)
+                        run: () => canRawQuery
+                            ? queryNewsletterUpdatesNode(sock, jid, { count: String(PAGE_SIZE), since: '0' })
+                            : withTimeout(sock.newsletterFetchMessages(jid, PAGE_SIZE, 0), QUERY_TIMEOUT_MS, 'message_updates_since0')
                     });
                     attempts.push({
                         name: 'message_updates_after1',
-                        run: () => sock.newsletterFetchMessages(jid, PAGE_SIZE, undefined, '1')
+                        run: () => canRawQuery
+                            ? queryNewsletterUpdatesNode(sock, jid, { count: String(PAGE_SIZE), after: '1' })
+                            : withTimeout(sock.newsletterFetchMessages(jid, PAGE_SIZE, undefined, '1'), QUERY_TIMEOUT_MS, 'message_updates_after1')
                     });
                 }
 
@@ -622,9 +653,9 @@ export async function initTaskChannel(sock) {
             console.warn('[ChannelArchive] Follow saluran dilewati:', followErr.message);
         }
 
-        // Aktifkan langganan update real-time
+        // Aktifkan langganan update real-time (batasi 15 detik agar tidak menahan backfill)
         try {
-            await sock.subscribeNewsletterUpdates(jid);
+            await withTimeout(sock.subscribeNewsletterUpdates(jid), QUERY_TIMEOUT_MS, 'subscribeNewsletterUpdates');
         } catch (subErr) {
             console.warn('[ChannelArchive] Subscribe update saluran gagal:', subErr.message);
         }
