@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import axios from 'axios';
-import { proto, downloadContentFromMessage, getBinaryNodeChild, getBinaryNodeChildren } from 'baileys';
+import { proto, downloadContentFromMessage, getBinaryNodeChild, S_WHATSAPP_NET } from 'baileys';
 import { extension as mimeExtension, lookup as mimeLookup } from 'mime-types';
 import config from '../config.js';
 import { unwrapMessage, getMessageType, getMessageContent } from './adapter/messageUnwrapper.js';
@@ -224,14 +224,22 @@ async function upsertDecodedMessage(rawMsg, { serverId, messageId, timestamp }) 
 
     let unwrapped = unwrapMessage(rawMsg);
     let isEdit = false;
+    let targetServerId = unwrapped?.protocolMessage?.key?.server_id || rawMsg?.protocolMessage?.key?.server_id || '';
 
-    // Tangani pesan saluran yang diedit (protocolMessage.editedMessage atau editedMessage.message)
-    if (unwrapped.protocolMessage?.editedMessage) {
-        unwrapped = unwrapMessage(unwrapped.protocolMessage.editedMessage);
-        isEdit = true;
-    } else if (unwrapped.editedMessage?.message) {
-        unwrapped = unwrapMessage(unwrapped.editedMessage.message);
-        isEdit = true;
+    // Tangani pesan saluran yang diedit (termasuk yang terbungkus berlapis editedMessage -> protocolMessage.editedMessage)
+    for (let i = 0; i < 5; i++) {
+        if (unwrapped?.protocolMessage?.editedMessage) {
+            if (!targetServerId && unwrapped.protocolMessage?.key?.server_id) {
+                targetServerId = unwrapped.protocolMessage.key.server_id;
+            }
+            unwrapped = unwrapMessage(unwrapped.protocolMessage.editedMessage);
+            isEdit = true;
+        } else if (unwrapped?.editedMessage?.message) {
+            unwrapped = unwrapMessage(unwrapped.editedMessage.message);
+            isEdit = true;
+        } else {
+            break;
+        }
     }
 
     const msgType = getMessageType(unwrapped);
@@ -246,7 +254,7 @@ async function upsertDecodedMessage(rawMsg, { serverId, messageId, timestamp }) 
         return { added: false, updated: false };
     }
 
-    const targetServerId = rawMsg?.protocolMessage?.key?.server_id || serverId || '';
+    targetServerId = targetServerId || serverId || '';
     const id = String(targetServerId || messageId || `${timestamp}_${Math.random().toString(36).slice(2, 8)}`);
     const store = loadStore();
     const existing = store.messages.find((item) => item.id === id || (targetServerId && item.serverId === String(targetServerId)));
@@ -289,13 +297,68 @@ async function upsertDecodedMessage(rawMsg, { serverId, messageId, timestamp }) 
     return { added: true, updated: false, record };
 }
 
-function parseNewsletterFetchNodes(iqResult) {
-    const updatesNode =
-        getBinaryNodeChild(iqResult, 'message_updates') ||
-        getBinaryNodeChild(iqResult, 'messages') ||
-        iqResult;
+function collectNodesByTag(node, targetTag, out = [], depth = 0) {
+    if (!node || depth > 8) return out;
+    if (Array.isArray(node)) {
+        for (const item of node) collectNodesByTag(item, targetTag, out, depth + 1);
+        return out;
+    }
+    if (typeof node !== 'object') return out;
+    if (node.tag === targetTag) {
+        out.push(node);
+        return out;
+    }
+    if (Array.isArray(node.content)) {
+        for (const child of node.content) collectNodesByTag(child, targetTag, out, depth + 1);
+    }
+    return out;
+}
 
-    const msgNodes = getBinaryNodeChildren(updatesNode, 'message');
+function describeNodeShape(node, depth = 0) {
+    if (!node || depth > 4) return '';
+    if (Array.isArray(node)) {
+        return node.slice(0, 6).map((c) => describeNodeShape(c, depth)).filter(Boolean).join(', ');
+    }
+    if (typeof node !== 'object') {
+        return node instanceof Uint8Array ? `<bytes:${node.length}>` : typeof node;
+    }
+    const attrText = node.attrs
+        ? (node.tag === 'error'
+            ? Object.entries(node.attrs).map(([k, v]) => `${k}=${v}`).join(',')
+            : Object.keys(node.attrs).join(','))
+        : '';
+    const inner = Array.isArray(node.content)
+        ? `[${node.content.slice(0, 5).map((c) => describeNodeShape(c, depth + 1)).join('; ')}${node.content.length > 5 ? `; +${node.content.length - 5}` : ''}]`
+        : (node.content instanceof Uint8Array ? `<bytes:${node.content.length}>` : '');
+    return `<${node.tag || '?'}${attrText ? `(${attrText})` : ''}>${inner}`;
+}
+
+function decodeNewsletterPayload(bytes) {
+    try {
+        const msg = proto.Message.decode(bytes);
+        const unwrapped = unwrapMessage(msg);
+        const t = getMessageType(unwrapped);
+        if ((t && getMessageContent(unwrapped, t)) || extractMediaMeta(unwrapped, t) || unwrapped.protocolMessage || unwrapped.editedMessage) {
+            return msg;
+        }
+    } catch { }
+
+    try {
+        const info = proto.WebMessageInfo.decode(bytes);
+        if (info?.message) return info.message;
+    } catch { }
+
+    try {
+        return proto.Message.decode(bytes);
+    } catch {
+        return null;
+    }
+}
+
+function parseNewsletterFetchNodes(iqResult) {
+    // Cari node <message> secara rekursif agar tahan terhadap variasi struktur
+    // (<iq><messages><message>, <iq><message_updates><messages><message>, dsb.)
+    const msgNodes = collectNodesByTag(iqResult, 'message');
     const parsed = [];
 
     for (const node of msgNodes) {
@@ -303,14 +366,15 @@ function parseNewsletterFetchNodes(iqResult) {
         const messageId = node?.attrs?.id || '';
         const timestamp = Number(node?.attrs?.t) || 0;
         const plaintextNode = getBinaryNodeChild(node, 'plaintext');
-        if (!plaintextNode?.content) continue;
+        const rawBytes = plaintextNode?.content || (node?.content instanceof Uint8Array ? node.content : null);
+        if (!rawBytes) continue;
 
         try {
-            const bytes = plaintextNode.content instanceof Uint8Array
-                ? plaintextNode.content
-                : Buffer.from(plaintextNode.content);
-            const decoded = proto.Message.decode(bytes);
-            parsed.push({ serverId, messageId, timestamp, message: decoded });
+            const bytes = rawBytes instanceof Uint8Array ? rawBytes : Buffer.from(rawBytes);
+            const decoded = decodeNewsletterPayload(bytes);
+            if (decoded) {
+                parsed.push({ serverId, messageId, timestamp, message: decoded });
+            }
         } catch (err) {
             console.warn(`[ChannelArchive] Gagal decode protobuf pesan channel ${serverId}:`, err.message);
         }
@@ -319,10 +383,40 @@ function parseNewsletterFetchNodes(iqResult) {
     return parsed;
 }
 
-async function fetchOlderNewsletterPage(sock, jid, count, beforeServerId) {
-    if (typeof sock.query === 'function' && beforeServerId) {
-        const attrs = { count: String(count), before: String(beforeServerId) };
-        const result = await sock.query({
+async function queryNewsletterMessagesNode(sock, attrs) {
+    return sock.query({
+        tag: 'iq',
+        attrs: {
+            id: sock.generateMessageTag(),
+            type: 'get',
+            xmlns: 'newsletter',
+            to: S_WHATSAPP_NET
+        },
+        content: [{ tag: 'messages', attrs }]
+    });
+}
+
+async function fetchOlderNewsletterPage(sock, strategy, { jid, inviteCode, count, beforeServerId }) {
+    if (typeof sock.query === 'function' && typeof sock.generateMessageTag === 'function' && beforeServerId) {
+        if (strategy === 'messages_jid') {
+            const raw = await queryNewsletterMessagesNode(sock, {
+                type: 'jid',
+                jid,
+                count: String(count),
+                before: String(beforeServerId)
+            });
+            return parseNewsletterFetchNodes(raw);
+        }
+        if (strategy === 'messages_invite' && inviteCode) {
+            const raw = await queryNewsletterMessagesNode(sock, {
+                type: 'invite',
+                key: inviteCode,
+                count: String(count),
+                before: String(beforeServerId)
+            });
+            return parseNewsletterFetchNodes(raw);
+        }
+        const raw = await sock.query({
             tag: 'iq',
             attrs: {
                 id: sock.generateMessageTag(),
@@ -330,9 +424,9 @@ async function fetchOlderNewsletterPage(sock, jid, count, beforeServerId) {
                 xmlns: 'newsletter',
                 to: jid
             },
-            content: [{ tag: 'message_updates', attrs }]
+            content: [{ tag: 'message_updates', attrs: { count: String(count), before: String(beforeServerId) } }]
         });
-        return parseNewsletterFetchNodes(result);
+        return parseNewsletterFetchNodes(raw);
     }
     const result = await sock.newsletterFetchMessages(jid, count);
     return parseNewsletterFetchNodes(result);
@@ -359,15 +453,73 @@ export async function syncChannelHistory(sock, targetJid = null, { force = false
     let addedCount = 0;
     let updatedCount = 0;
     let fetchedTotal = 0;
+    let activeStrategy = 'message_updates_default';
+    const diagnostics = [];
+
+    const inviteCode = store.channel?.invite || extractInviteCode(config.TASK_CHANNEL_INVITE);
+    const canRawQuery = typeof sock.query === 'function' && typeof sock.generateMessageTag === 'function';
 
     try {
         const seenServerIds = new Set();
         let beforeCursor = null;
 
         for (let page = 0; page < MAX_BACKFILL_PAGES; page++) {
-            const batch = page === 0
-                ? parseNewsletterFetchNodes(await sock.newsletterFetchMessages(jid, PAGE_SIZE))
-                : await fetchOlderNewsletterPage(sock, jid, PAGE_SIZE, beforeCursor);
+            let batch = [];
+
+            if (page === 0) {
+                const attempts = [];
+                // Prioritas utama: IQ <messages type="jid"> ke S_WHATSAPP_NET (sesuai protokol WA / whatsmeow GetNewsletterMessages)
+                // karena sock.newsletterFetchMessages di Baileys 7.1.1 mengirim <message_updates> (hanya update/reaksi).
+                if (canRawQuery) {
+                    attempts.push({
+                        name: 'messages_jid',
+                        run: () => queryNewsletterMessagesNode(sock, { type: 'jid', jid, count: String(PAGE_SIZE) })
+                    });
+                    if (inviteCode) {
+                        attempts.push({
+                            name: 'messages_invite',
+                            run: () => queryNewsletterMessagesNode(sock, { type: 'invite', key: inviteCode, count: String(PAGE_SIZE) })
+                        });
+                    }
+                }
+                if (typeof sock.newsletterFetchMessages === 'function') {
+                    attempts.push({
+                        name: 'message_updates_default',
+                        run: () => sock.newsletterFetchMessages(jid, PAGE_SIZE)
+                    });
+                    attempts.push({
+                        name: 'message_updates_since0',
+                        run: () => sock.newsletterFetchMessages(jid, PAGE_SIZE, 0)
+                    });
+                    attempts.push({
+                        name: 'message_updates_after1',
+                        run: () => sock.newsletterFetchMessages(jid, PAGE_SIZE, undefined, '1')
+                    });
+                }
+
+                for (const attempt of attempts) {
+                    try {
+                        const raw = await attempt.run();
+                        const shape = describeNodeShape(raw);
+                        const parsed = parseNewsletterFetchNodes(raw);
+                        if (parsed.length > 0) {
+                            activeStrategy = attempt.name;
+                            batch = parsed;
+                            console.log(`[ChannelArchive] Strategi "${attempt.name}" berhasil mengambil ${parsed.length} pesan dari ${jid}.`);
+                            break;
+                        }
+                        diagnostics.push(`${attempt.name}: 0 pesan ${shape || '(kosong)'}`);
+                    } catch (attemptErr) {
+                        diagnostics.push(`${attempt.name}: ERROR ${attemptErr.message}`);
+                    }
+                }
+
+                if (batch.length === 0) {
+                    console.warn(`[ChannelArchive] 0 pesan ter-parse dari ${jid}. Diagnostik: ${diagnostics.join(' | ')}`);
+                }
+            } else {
+                batch = await fetchOlderNewsletterPage(sock, activeStrategy, { jid, inviteCode, count: PAGE_SIZE, beforeServerId: beforeCursor });
+            }
 
             if (!batch || batch.length === 0) break;
 
@@ -397,7 +549,6 @@ export async function syncChannelHistory(sock, targetJid = null, { force = false
                 break;
             }
 
-            // Jika cursor tidak bergerak mundur, hentikan agar tidak loop tanpa akhir
             if (beforeCursor !== null && minNumericServerId >= Number(beforeCursor)) {
                 break;
             }
@@ -408,13 +559,16 @@ export async function syncChannelHistory(sock, targetJid = null, { force = false
         saveStore();
 
         console.log(`[ChannelArchive] Sinkronisasi selesai: ${fetchedTotal} diperiksa, ${addedCount} baru, ${updatedCount} diperbarui (total arsip: ${store.messages.length}).`);
+        const diagText = diagnostics.join(' | ');
         return {
             success: true,
             channelName: store.channel?.name || jid,
+            strategy: batchUsedStrategy(fetchedTotal, activeStrategy),
             fetched: fetchedTotal,
             added: addedCount,
             updated: updatedCount,
-            totalStored: store.messages.length
+            totalStored: store.messages.length,
+            ...(store.messages.length === 0 && diagText ? { rawShape: diagText } : {})
         };
     } catch (err) {
         console.error('[ChannelArchive] Gagal sinkronisasi riwayat saluran:', err.message);
@@ -422,6 +576,10 @@ export async function syncChannelHistory(sock, targetJid = null, { force = false
     } finally {
         isSyncing = false;
     }
+}
+
+function batchUsedStrategy(fetchedTotal, strategy) {
+    return fetchedTotal > 0 ? strategy : null;
 }
 
 /**
