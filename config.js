@@ -33,6 +33,9 @@ const config = {
   API_AMMARICANO: process.env.API_AMMARICANO,
   GEMINI_API_KEY: process.env.GEMINI_API_KEY,
 
+  // WhatsApp Task Channel (Newsletter)
+  TASK_CHANNEL_INVITE: process.env.TASK_CHANNEL_INVITE || '0029VbDp7jf0bIdwQz4kCd22',
+
   // Image Link
   RYZUMI_DEFAULT_PP: process.env.RYZUMI_DEFAULT_PP,
   RYZUMI_BANNER: process.env.RYZUMI_BANNER,

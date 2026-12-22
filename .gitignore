@@ -3,5 +3,6 @@
 /package-lock.json
 /sessions
 /sessions_ai
+/data
 /tmp
 /.vscode

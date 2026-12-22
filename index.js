@@ -18,6 +18,7 @@ import express from 'express';
 import { setWhatsAppSocket, resetSocket } from './libs/socket-manager.js';
 import whatsappRouter from './api/whatsapp-gateway-api.js';
 import { trackMessage } from './plugins/group/group-topchat.js';
+import { initTaskChannel, handleIncomingChannelMessage } from './libs/channel-archive.js';
 
 const startTime = Math.floor(Date.now() / 1000);
 
@@ -234,6 +235,9 @@ async function connectToWhatsApp() {
                 // Register socket ke API gateway
                 setWhatsAppSocket(sock);
 
+                // Inisialisasi & backfill saluran tugas WA secara non-blocking di background
+                initTaskChannel(sock).catch(err => console.error('[ChannelArchive Init Error]:', err.message));
+
                 // Tunggu sinkronisasi awal maksimal 3 detik agar cache terisi sebelum melayani pesan
                 const syncPromise = syncGroups(sock);
                 await Promise.race([
@@ -253,6 +257,12 @@ async function connectToWhatsApp() {
 
             for (const m of messages) {
                 if (!m.message) continue;
+
+                // Tangkap & arsipkan pesan dari saluran WA (@newsletter) tanpa meneruskannya ke botHandler
+                if (m.key?.remoteJid?.endsWith('@newsletter')) {
+                    handleIncomingChannelMessage(sock, m).catch(err => console.error('[ChannelArchive Error]:', err.message));
+                    continue;
+                }
 
                 // Simpan pesan ke cache agar getMessage bisa melayani retry dekripsi & media
                 cacheMessage(m);

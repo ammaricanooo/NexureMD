@@ -12,6 +12,7 @@ import Setting from '../databases/orm/Setting.js';
 import { callDeeperSeeker } from './deeperseeker.js';
 import { callGemini } from './gemini.js';
 import { webSearch, fetchWebPage } from './ai-web-tools.js';
+import { queryChannelMessages, sendChannelMedia, syncChannelHistory, getTrackedChannelInfo } from './channel-archive.js';
 import { plugins } from './hot-reload.js';
 import { processAuth } from '../middlewares/auth.js';
 import { validatePlugin } from '../middlewares/validator.js';
@@ -179,6 +180,12 @@ function buildFallbackActionSummary(executedSteps, errorMsg) {
             lines.push(`• Error: ${out.error}`);
         } else if (step.name === 'send_file_to_chat') {
             lines.push(`• Terkirim ${out.sentCount || 0} file${out.sentFiles?.length ? ': ' + out.sentFiles.map((f) => f.file).join(', ') : ''}`);
+        } else if (step.name === 'send_channel_media') {
+            lines.push(`• Terkirim ${out.sentCount || 0} media dari saluran${out.sent?.length ? ': ' + out.sent.map((f) => f.fileName).join(', ') : ''}`);
+        } else if (step.name === 'sync_channel_tasks') {
+            lines.push(`• Sinkronisasi saluran selesai (${out.added ?? 0} pesan baru, total ${out.totalStored ?? 0} tersimpan).`);
+        } else if (step.name === 'get_channel_tasks') {
+            lines.push(`• Ditemukan ${out.matchedCount ?? 0} pesan di arsip saluran.`);
         } else if (step.name === 'edit_file' || step.name === 'write_file') {
             lines.push(`• File: ${out.path || step.arguments?.path} (${out.replacements ? `${out.replacements} penggantian` : `${out.bytes || 0} byte`})`);
         } else if (step.name === 'manage_path') {
@@ -231,6 +238,23 @@ const PUBLIC_TOOLS = {
 
     async fetch_webpage({ url }) {
         return await fetchWebPage({ url });
+    },
+
+    async get_channel_tasks({ query = '', limit = 20, onlyWithMedia = false, sinceDays = 0 }) {
+        return queryChannelMessages({ query, limit, onlyWithMedia, sinceDays });
+    },
+
+    async send_channel_media({ messageIds = [], query = '', limit = 5, asDocument = false }, ctx) {
+        return await sendChannelMedia(ctx?.sock, ctx?.remoteJid, ctx?.m, {
+            messageIds,
+            query,
+            limit,
+            asDocument
+        });
+    },
+
+    async sync_channel_tasks(_args, ctx) {
+        return await syncChannelHistory(ctx?.sock, null, { force: false });
     },
 
     async run_bot_command({ command }, ctx) {
@@ -979,14 +1003,24 @@ function getDynamicBotCommandsList(isOwner = false) {
  */
 export function getAgentSystemInstructions(isOwner = false) {
     const commandCatalog = getDynamicBotCommandsList(isOwner);
+    const chInfo = getTrackedChannelInfo();
+    const channelHint = chInfo.configured
+        ? `\nSALURAN TUGAS WA YANG DIPANTAU: "${chInfo.name}" (${chInfo.totalMessages} pesan terarsip).
+Jika pengguna (SIAPA SAJA) bertanya tentang tugas, PR, pengumuman, deadline, info dari saluran, atau meminta dikirimkan gambar/file tugas dari saluran:
+- WAJIB panggil get_channel_tasks terlebih dahulu (jangan mengarang!). Jika pengguna merasa ada tugas terbaru yang belum muncul, panggil sync_channel_tasks dulu lalu get_channel_tasks.
+- Jika pengguna meminta gambar/foto/dokumen tugas dari saluran, panggil send_channel_media dengan messageIds (dari hasil get_channel_tasks) atau query yang sesuai.`
+        : '';
 
     const publicSection = `
-KEMAMPUAN TOOL PINTAR (WEB & BOT COMMAND):
+KEMAMPUAN TOOL PINTAR (WEB, SALURAN TUGAS & BOT COMMAND):
 Kamu punya akses ke tool nyata berikut jika dibutuhkan:
 1. web_search({"query": "...", "maxResults": 5}) -> Cari informasi terbaru di internet (berita, cuaca, kurs, fakta terkini, dll).
 2. fetch_webpage({"url": "https://..."}) -> Buka dan baca isi teks dari sebuah link/URL halaman web.
-3. run_bot_command({"command": ".namacommand argumen"}) -> Jalankan fitur plugin bot WhatsApp di bawah ini secara langsung sesuai permintaan pengguna:
-${commandCatalog}`;
+3. get_channel_tasks({"query": "", "limit": 20, "onlyWithMedia": false, "sinceDays": 0}) -> Baca/cari pesan tugas & pengumuman dari arsip Saluran WhatsApp tugas (read-only, aman untuk semua pengguna).
+4. send_channel_media({"messageIds": ["id1", "id2"], "query": "", "limit": 5, "asDocument": false}) -> Kirim gambar/dokumen/video tugas dari arsip Saluran WhatsApp langsung ke chat ini (aman untuk semua pengguna).
+5. sync_channel_tasks({}) -> Tarik pesan terbaru dari Saluran WhatsApp tugas sekarang (ada cooldown 15 detik).
+6. run_bot_command({"command": ".namacommand argumen"}) -> Jalankan fitur plugin bot WhatsApp di bawah ini secara langsung sesuai permintaan pengguna:
+${commandCatalog}${channelHint}`;
 
     const ownerSection = isOwner ? `
 
