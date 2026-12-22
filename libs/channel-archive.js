@@ -222,7 +222,18 @@ function getExtraNewsletterText(unwrapped, msgType) {
 async function upsertDecodedMessage(rawMsg, { serverId, messageId, timestamp }) {
     if (!rawMsg) return { added: false, updated: false };
 
-    const unwrapped = unwrapMessage(rawMsg);
+    let unwrapped = unwrapMessage(rawMsg);
+    let isEdit = false;
+
+    // Tangani pesan saluran yang diedit (protocolMessage.editedMessage atau editedMessage.message)
+    if (unwrapped.protocolMessage?.editedMessage) {
+        unwrapped = unwrapMessage(unwrapped.protocolMessage.editedMessage);
+        isEdit = true;
+    } else if (unwrapped.editedMessage?.message) {
+        unwrapped = unwrapMessage(unwrapped.editedMessage.message);
+        isEdit = true;
+    }
+
     const msgType = getMessageType(unwrapped);
     if (!msgType || ['protocolMessage', 'reactionMessage', 'senderKeyDistributionMessage', 'messageContextInfo'].includes(msgType)) {
         return { added: false, updated: false };
@@ -235,14 +246,19 @@ async function upsertDecodedMessage(rawMsg, { serverId, messageId, timestamp }) 
         return { added: false, updated: false };
     }
 
-    const id = String(serverId || messageId || `${timestamp}_${Math.random().toString(36).slice(2, 8)}`);
+    const targetServerId = rawMsg?.protocolMessage?.key?.server_id || serverId || '';
+    const id = String(targetServerId || messageId || `${timestamp}_${Math.random().toString(36).slice(2, 8)}`);
     const store = loadStore();
-    const existing = store.messages.find((item) => item.id === id || (serverId && item.serverId === String(serverId)));
+    const existing = store.messages.find((item) => item.id === id || (targetServerId && item.serverId === String(targetServerId)));
 
-    // Jika pesan sudah ada dan media sudah tersimpan (atau tidak ada media), lewati
+    // Jika pesan sudah ada dan media sudah tersimpan (atau tidak ada media)
     if (existing && (!mediaInfo || existing.media?.localFileName)) {
-        if (text && !existing.text) {
+        if (text && (isEdit || !existing.text || text !== existing.text)) {
             existing.text = text;
+            if (timestamp && Number(timestamp) > (Number(existing.timestamp) || 0)) {
+                existing.timestamp = Number(timestamp);
+                existing.dateWib = formatDateWib(Number(timestamp));
+            }
             return { added: false, updated: true, record: existing };
         }
         return { added: false, updated: false, record: existing };
@@ -256,7 +272,7 @@ async function upsertDecodedMessage(rawMsg, { serverId, messageId, timestamp }) 
     const ts = Number(timestamp) || Math.floor(Date.now() / 1000);
     const record = {
         id,
-        serverId: serverId ? String(serverId) : (existing?.serverId || ''),
+        serverId: targetServerId ? String(targetServerId) : (existing?.serverId || ''),
         timestamp: ts,
         dateWib: formatDateWib(ts),
         type: msgType,

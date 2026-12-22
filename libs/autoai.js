@@ -441,7 +441,6 @@ Karakter & Gaya Komunikasi:
             }
         }
 
-        let actionHistoryNote = '';
         aiResponse = await runAgentLoop({
             prompt: promptForLoop,
             imgUrl: mediaDataUri,
@@ -453,20 +452,20 @@ Karakter & Gaya Komunikasi:
             sock,
             m,
             msgData,
-            remoteJid: msgData.remoteJid,
-            onActions: (_steps, summary) => {
-                actionHistoryNote = summary;
-            }
+            remoteJid: msgData.remoteJid
         });
 
         if (aiResponse) {
             // Batasi ukuran teks dokumen/prompt yang disimpan ke memori persisten agar sesi tidak membengkak
+            // Jangan simpan log internal [Aksi dijalankan: ...] atau <tool_result> agar AI tidak meniru/berhalusinasi di giliran berikutnya
             const historyUserText = fullPromptText.length > 2500
                 ? `${fullPromptText.slice(0, 2500)}\n... [konteks sebelumnya dipotong]`
                 : fullPromptText;
-            const historyModelText = actionHistoryNote
-                ? `${actionHistoryNote}\n${aiResponse}`
-                : aiResponse;
+            const historyModelText = String(aiResponse)
+                .replace(/<tool_call>[\s\S]*?<\/tool_call>/gi, '')
+                .replace(/<tool_result[\s\S]*?<\/tool_result>/gi, '')
+                .replace(/^\[Aksi dijalankan:[^\n]*\]\s*/gim, '')
+                .trim();
 
             session.history.push({
                 role: 'user',
@@ -474,7 +473,7 @@ Karakter & Gaya Komunikasi:
             });
             session.history.push({
                 role: 'model',
-                parts: [{ text: historyModelText }]
+                parts: [{ text: historyModelText || aiResponse }]
             });
 
             // Simpan histori ke file JSON persisten (maksimal 16 item)

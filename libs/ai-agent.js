@@ -166,7 +166,16 @@ function stripToolCallArtifacts(text) {
     return String(text)
         .replace(/<tool_call>[\s\S]*?<\/tool_call>/gi, '')
         .replace(/<tool_call>[\s\S]*$/gi, '')
+        .replace(/<tool_result[^>]*>[\s\S]*?<\/tool_result>/gi, '')
+        .replace(/<tool_result[^>]*>[\s\S]*$/gi, '')
+        .replace(/^\[Aksi dijalankan:[^\n]*\]\s*/gim, '')
+        .replace(/^\s*\n{3,}/g, '\n\n')
         .trim();
+}
+
+function hasFabricatedToolOutput(text) {
+    if (!text || typeof text !== 'string') return false;
+    return /<tool_result\b/i.test(text) || /\[Aksi dijalankan:/i.test(text);
 }
 
 function buildFallbackActionSummary(executedSteps, errorMsg) {
@@ -1046,16 +1055,16 @@ BATASAN KEAMANAN SERVER (PENGGUNA NON-OWNER):
     return `${publicSection}${ownerSection}
 
 ATURAN PEMANGGILAN TOOL:
-- Hanya panggil tool jika pertanyaan memang membutuhkan data internet real-time, membuka URL, menjalankan fitur bot, atau aksi server/DB (jika hanya ngobrol biasa atau pertanyaan pengetahuan umum, jawab langsung tanpa tool).
+- Hanya panggil tool jika pertanyaan memang membutuhkan data internet real-time, membuka URL, membaca/mengirim tugas saluran, menjalankan fitur bot, atau aksi server/DB (jika hanya ngobrol biasa atau pertanyaan pengetahuan umum, jawab langsung tanpa tool).
 - Saat memanggil tool, balas HANYA dengan blok XML berikut (boleh menyertakan lebih dari satu blok <tool_call> jika ada beberapa aksi sekaligus):
 <tool_call>
 {"name": "nama_tool", "arguments": {"param": "nilai"}}
 </tool_call>
-- Setelah tool dieksekusi, kamu akan menerima hasilnya dalam blok <tool_result>...</tool_result>.
+- DILARANG KERAS menulis <tool_result>, [Aksi dijalankan: ...], atau mengarang/memalsukan isi tugas, tanggal, nama mata kuliah, maupun ID saluran! Sistem yang akan mengeksekusi tool dan mengirimkan <tool_result> asli kepadamu.
 - Untuk tugas edit kode: baca file dulu dengan read_file -> gunakan edit_file (jangan timpa file panjang dengan write_file) -> verifikasi sintaks dengan run_command ("node -c <file>").
 - Jika pengguna meminta mengirim lebih dari 1 file (atau semua file di suatu folder), pastikan SEMUA terkirim memakai "paths": [...] atau "dir": "...".
 - Jika mengulang perintah/aksi yang gagal, ubah pendekatannya (jangan memanggil perintah yang persis sama berulang kali).
-- Maksimal ${MAX_AGENT_STEPS} langkah per giliran. Setelah selesai, berikan jawaban akhir yang rapi, jelas, dan jujur sesuai hasil tool dengan gaya Nexure-Bot!`.trim();
+- Maksimal ${MAX_AGENT_STEPS} langkah per giliran. Setelah selesai, berikan jawaban akhir yang rapi, jelas, dan jujur sesuai hasil tool dengan gaya Nexure-Bot (tanpa menampilkan tag XML atau log teknis internal)!`.trim();
 }
 
 /**
@@ -1194,29 +1203,44 @@ export async function runAgentLoop({
 
     for (const item of history) {
         const role = item.role === 'model' ? 'assistant' : 'user';
-        const content = Array.isArray(item.parts)
+        const rawContent = Array.isArray(item.parts)
             ? item.parts.map((p) => p.text || '').join('\n').trim()
             : (item.content || '');
+        // Bersihkan artefak lama dari histori tersimpan agar model tidak meniru [Aksi dijalankan: ...] atau <tool_result>
+        const content = role === 'assistant' ? stripToolCallArtifacts(rawContent) : rawContent;
         if (content) {
             messages.push({ role, content });
         }
+    }
+
+    // Jika pengguna bertanya soal tugas/saluran, sisipkan snapshot asli arsip saluran (anti-halusinasi)
+    let enrichedPrompt = prompt;
+    const chInfo = getTrackedChannelInfo();
+    const isTaskChannelQuery = chInfo.configured && /\b(tugas|pr|saluran|channel|kbr|pengumuman|deadline|matkul|kuliah|praktek|praktik|laporan)\b/i.test(String(prompt || ''));
+    if (isTaskChannelQuery) {
+        const snapshot = queryChannelMessages({ limit: 15 });
+        const snapshotNote = snapshot.totalArchived > 0
+            ? `[DATA ASLI ARSIP SALURAN "${snapshot.channelName}" — ${snapshot.totalArchived} pesan tersimpan, terakhir sync: ${snapshot.lastSyncAt || '-'}]\n${JSON.stringify(snapshot.messages, null, 2)}\n(Gunakan HANYA data asli di atas saat menjawab! Jika diminta gambar/file tugas, panggil send_channel_media dengan messageIds dari daftar di atas. Jika pengguna meminta update paling baru, boleh panggil sync_channel_tasks dulu.)`
+            : `[INFO ASLI ARSIP SALURAN "${snapshot.channelName}"]: Saat ini arsip lokal masih 0 pesan (kosong). WAJIB panggil <tool_call>{"name":"sync_channel_tasks","arguments":{}}</tool_call> dulu, lalu JANGAN mengarang tugas jika tetap kosong!`;
+        enrichedPrompt = `${snapshotNote}\n\n${prompt}`;
     }
 
     if (imgUrl) {
         messages.push({
             role: 'user',
             content: [
-                { type: 'text', text: prompt },
+                { type: 'text', text: enrichedPrompt },
                 { type: 'image_url', image_url: { url: imgUrl } }
             ]
         });
     } else {
-        messages.push({ role: 'user', content: prompt });
+        messages.push({ role: 'user', content: enrichedPrompt });
     }
 
     const executedSteps = [];
     const callSignatures = new Map();
     let reactedStatus = '';
+    let fakeOutputRetries = 0;
 
     const updateProgressReaction = (emoji) => {
         if (!sock || !remoteJid || !m?.key || reactedStatus === emoji) return;
@@ -1269,6 +1293,18 @@ export async function runAgentLoop({
             }
 
             if (toolCalls.length === 0) {
+                // Cegah AI memalsukan <tool_result> atau meniru [Aksi dijalankan: ...] tanpa benar-benar memanggil tool
+                if (hasFabricatedToolOutput(aiText) && fakeOutputRetries < 2) {
+                    fakeOutputRetries++;
+                    console.warn(`[AIAgent] Mendeteksi output tool palsu/halusinasi (retry ${fakeOutputRetries}/2), meminta koreksi...`);
+                    messages.push({ role: 'assistant', content: aiText });
+                    messages.push({
+                        role: 'user',
+                        content: '[KOREKSI SISTEM] JANGAN pernah menulis [Aksi dijalankan: ...] atau <tool_result> sendiri! Itu palsu karena sistem tidak menjalankan tool apa pun. Jika butuh data terbaru, balas HANYA dengan <tool_call>{"name":"nama_tool","arguments":{...}}</tool_call>. Jika data asli sudah tersedia di prompt, jawab langsung dengan jujur TANPA <tool_result> dan TANPA [Aksi dijalankan: ...].'
+                    });
+                    continue;
+                }
+
                 const cleaned = stripToolCallArtifacts(aiText);
                 if (cleaned) return cleaned;
                 if (executedSteps.length > 0) return buildFallbackActionSummary(executedSteps);
